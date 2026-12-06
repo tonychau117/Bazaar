@@ -1,13 +1,58 @@
+import asyncio # runs the periodic refresh without blocking FastAPI's event loop
+from contextlib import asynccontextmanager # connects background-task setup and cleanup to application startup
 from fastapi import Body, FastAPI, HTTPException # provides request body parsing, route registration, and HTTP errors
 from fastapi.middleware.cors import CORSMiddleware # allows the React frontend to call this API from another origin
+import logging # records the result of scheduled refresh attempts
+import math # validates the configured refresh interval
 import os # reads optional deployment settings from environment variables
 from Database import redis_client, postgres_client # call redis client so we can it, call postgres client so that we can use it
 import requests # requests to pull from hypixel api
 from datetime import datetime, timezone # to get current time
 import psycopg
 from redis.exceptions import RedisError # identifies errors raised by the Redis client
+import threading # prevents scheduled and manual refreshes from writing at the same time
 
-app = FastAPI() # creating api
+logger = logging.getLogger(__name__) # creates a module logger for background refresh results
+DEFAULT_REFRESH_INTERVAL_SECONDS = 300.0 # refreshes the Bazaar data every five minutes by default
+try: # validates the optional refresh interval setting
+    REFRESH_INTERVAL_SECONDS = float(os.getenv("HYPIXEL_REFRESH_INTERVAL_SECONDS", str(DEFAULT_REFRESH_INTERVAL_SECONDS))) # reads the refresh interval in seconds
+    if not math.isfinite(REFRESH_INTERVAL_SECONDS) or REFRESH_INTERVAL_SECONDS < 0: # rejects invalid, infinite, or negative intervals
+        raise ValueError("Refresh interval must be a finite non-negative number") # routes invalid values through the fallback below
+except ValueError: # handles invalid environment variable values without preventing startup
+    logger.warning("Invalid HYPIXEL_REFRESH_INTERVAL_SECONDS; using the five-minute default") # records that the default interval will be used
+    REFRESH_INTERVAL_SECONDS = DEFAULT_REFRESH_INTERVAL_SECONDS # restores the safe default interval
+refresh_lock = threading.Lock() # serializes manual and scheduled database refreshes
+
+
+async def refresh_bazaar_periodically(): # refreshes Bazaar prices on a fixed schedule after app startup
+    while True: # keeps refreshing until FastAPI shuts down
+        try: # lets an individual failure be logged without stopping future refreshes
+            summary = await asyncio.to_thread(loadData) # runs the shared, lock-protected refresh outside the event loop
+            logger.info("Scheduled Bazaar refresh completed: %s items", summary["items_processed"]) # records the number of updated products
+        except Exception: # catches upstream, database, and cache errors from the refresh helper
+            logger.exception("Scheduled Bazaar refresh failed; the next attempt will retry") # logs the failure and preserves the schedule
+        await asyncio.sleep(REFRESH_INTERVAL_SECONDS) # waits before attempting the next refresh
+
+
+@asynccontextmanager # registers background-task startup and cleanup with FastAPI
+async def lifespan(_: FastAPI): # manages the scheduled task for this application process
+    refresh_task = None # stores the scheduler task when periodic refresh is enabled
+    if REFRESH_INTERVAL_SECONDS > 0: # treats zero as an explicit way to disable scheduled refreshes
+        refresh_task = asyncio.create_task(refresh_bazaar_periodically()) # starts with an immediate refresh and then repeats on the configured interval
+    else: # handles an explicitly disabled background schedule
+        logger.info("Scheduled Bazaar refresh is disabled") # records the disabled configuration
+    try: # keeps the application running while the scheduler is active
+        yield # allows FastAPI to serve requests
+    finally: # cleans up the task when the application is shutting down
+        if refresh_task is not None: # skips cleanup when scheduling was disabled
+            refresh_task.cancel() # asks the scheduled loop to stop
+            try: # awaits the cancelled task so it exits cleanly
+                await refresh_task # waits for the background loop to finish
+            except asyncio.CancelledError: # handles the expected cancellation during shutdown
+                pass # ignores the cancellation after cleanup is complete
+
+
+app = FastAPI(lifespan=lifespan) # creates the API and enables its periodic refresh lifecycle
 frontend_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173") # reads allowed frontend origins, defaulting to local Vite
 app.add_middleware( # enables browser requests from the frontend's allowed origins
     CORSMiddleware, # uses FastAPI's CORS middleware
@@ -18,13 +63,18 @@ app.add_middleware( # enables browser requests from the frontend's allowed origi
 url = "https://api.hypixel.net/v2/skyblock/bazaar"
 now = datetime.now()
 
-# getting items -> cache to redis and write to SQL backend db for storage
-# this is going to run on startup for initial prices on current time
-# only retrieves new prices when requested or we can run it async in the back in given intervals
-@app.get("/items") # url
-def loadData():
+def refresh_bazaar_data(): # fetches current item prices and saves them to PostgreSQL and Redis
     # store the data as json
-    data = requests.get(url).json()
+    try: # handles network and response errors from the Hypixel API
+        response = requests.get(url, timeout=15) # requests current Bazaar data with a timeout so refresh work cannot hang forever
+        response.raise_for_status() # rejects unsuccessful HTTP responses before parsing their body
+        data = response.json() # parses the successful response as JSON
+    except requests.RequestException as error: # handles timeouts, connection errors, and unsuccessful HTTP statuses
+        raise HTTPException(status_code=502, detail="Hypixel Bazaar API request failed") from error # reports an upstream API failure to manual callers
+    except ValueError as error: # handles an invalid JSON response from Hypixel
+        raise HTTPException(status_code=502, detail="Hypixel Bazaar API returned invalid JSON") from error # reports an invalid upstream response to manual callers
+    if not isinstance(data, dict) or "products" not in data: # ensures the response contains the expected Bazaar product map
+        raise HTTPException(status_code=502, detail="Hypixel Bazaar API response is missing products") # rejects incomplete upstream responses
     result = {} # empty hashmap to store kv pairs
 
     for product_id, product in data["products"].items(): # loops through each item in the bz list
@@ -117,6 +167,12 @@ def loadData():
         "items_processed": len(result), # reports the number of products processed in this refresh
         "timestamp": now.isoformat() # formats the UTC refresh time as an ISO 8601 string
     } # finishes the response dictionary that FastAPI serializes to JSON
+
+
+@app.get("/items") # registers the manual refresh endpoint
+def loadData(): # allows a caller to request an immediate refresh
+    with refresh_lock: # prevents overlapping refresh jobs from closing the same active price records
+        return refresh_bazaar_data() # fetches and stores current prices using the shared refresh path
 
 
 def getCachedItem(query: str): # shares query validation and cache retrieval between both endpoints
